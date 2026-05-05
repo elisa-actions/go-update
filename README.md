@@ -45,6 +45,9 @@ jobs:
 ### Advanced usage
 
 ```yaml
+- uses: actions/checkout@v6
+  with:
+    token: ${{ secrets.GO_UPDATE_PAT }}
 - uses: elisa-actions/go-update@v1
   with:
     working-directory: ./go
@@ -100,12 +103,25 @@ permissions:
 Pull requests created using the default `GITHUB_TOKEN` **do not trigger other
 workflows** (`on: pull_request`, `on: push`, etc.). If your repository runs CI
 on PRs and you want those checks to run on the auto-generated PR, pass a
-personal access token (or a GitHub App token) via `github-token` instead:
+personal access token (or a GitHub App token) via `github-token` **and** to
+`actions/checkout` so that the `git push` performed by this action
+authenticates as the PAT owner rather than the default `GITHUB_TOKEN`:
 
 ```yaml
-with:
-  github-token: ${{ secrets.MY_PAT }}
+steps:
+  - uses: actions/checkout@v6
+    with:
+      token: ${{ secrets.MY_PAT }}
+  - uses: elisa-actions/go-update@v1
+    with:
+      github-token: ${{ secrets.MY_PAT }}
 ```
+
+Passing the PAT only to `github-token` is **not** sufficient: `actions/checkout`
+persists its token as the git credential helper, so without `token:` on the
+checkout step the `git push` still runs under `GITHUB_TOKEN` and downstream
+workflows are suppressed by GitHub's anti-recursion rule — even though the
+PR itself is opened by the PAT owner via `gh pr create`.
 
 ## How it works
 

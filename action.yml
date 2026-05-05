@@ -15,7 +15,7 @@ inputs:
     required: false
     default: '5'
   github-token:
-    description: 'Token used to push the branch and create the pull request. Use a PAT if the resulting PR must trigger other workflows (the default GITHUB_TOKEN does not).'
+    description: 'Token used to create the pull request. To make the resulting PR trigger other workflows, pass a PAT here AND to actions/checkout (token:); the default GITHUB_TOKEN does not trigger downstream workflows.'
     required: true
   base-branch:
     description: 'Base branch the pull request is opened against.'
