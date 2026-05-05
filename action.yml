@@ -1,0 +1,166 @@
+name: 'Go Update'
+description: 'Open a pull request that bumps the Go toolchain in go.mod to the latest stable release, with a configurable post-release cooldown.'
+author: 'Elisa'
+branding:
+  icon: 'arrow-up-circle'
+  color: 'blue'
+
+inputs:
+  working-directory:
+    description: 'Directory containing go.mod (relative to the repository root).'
+    required: false
+    default: '.'
+  cooldown-days:
+    description: 'Number of days to wait after a new Go release before opening an update PR.'
+    required: false
+    default: '5'
+  github-token:
+    description: 'Token used to push the branch and create the pull request. Use a PAT if the resulting PR must trigger other workflows (the default GITHUB_TOKEN does not).'
+    required: true
+  base-branch:
+    description: 'Base branch the pull request is opened against.'
+    required: false
+    default: 'main'
+  branch-prefix:
+    description: 'Prefix for the branch that will be created. The new Go version is appended to it.'
+    required: false
+    default: 'chore/update-go-'
+  commit-message:
+    description: 'Commit message and PR title. The placeholder {version} is replaced with the latest Go version.'
+    required: false
+    default: 'chore(go): update Go to {version}'
+  pr-body:
+    description: 'Pull request body. Placeholders {current} and {latest} are replaced with the detected versions.'
+    required: false
+    default: 'Automated bump of the Go toolchain from `{current}` to `{latest}`.'
+  git-user-name:
+    description: 'Git author name used for the commit.'
+    required: false
+    default: 'github-actions[bot]'
+  git-user-email:
+    description: 'Git author email used for the commit.'
+    required: false
+    default: 'github-actions[bot]@users.noreply.github.com'
+
+outputs:
+  current-version:
+    description: 'Current Go version detected from go.mod.'
+    value: ${{ steps.versions.outputs.current }}
+  latest-version:
+    description: 'Latest stable Go version reported by go.dev.'
+    value: ${{ steps.versions.outputs.latest }}
+  updated:
+    description: 'Set to "true" when an update branch was pushed (or attempted), "false" otherwise.'
+    value: ${{ steps.pr.outputs.updated }}
+  pr-branch:
+    description: 'Name of the branch that was pushed. Empty when no update was performed.'
+    value: ${{ steps.pr.outputs.branch }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up current Go
+      uses: actions/setup-go@v6
+      with:
+        go-version-file: ${{ inputs.working-directory }}/go.mod
+        cache: false
+
+    - name: Determine current and latest Go versions
+      id: versions
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        COOLDOWN_DAYS: ${{ inputs.cooldown-days }}
+      run: |
+        set -euo pipefail
+        current=$(go mod edit -json | jq -r .Go)
+        latest=$(curl -fsSL "https://go.dev/dl/?mode=json" \
+          | jq -r '[.[] | select(.stable == true)] | .[0].version' \
+          | sed 's/^go//')
+        echo "current=${current}" | tee -a "$GITHUB_OUTPUT"
+        echo "latest=${latest}"  | tee -a "$GITHUB_OUTPUT"
+
+        if [ "${current}" = "${latest}" ]; then
+          echo "Already on latest"
+          echo "should_update=false" | tee -a "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        released=$(curl -fsSL \
+          "https://proxy.golang.org/golang.org/toolchain/@v/v0.0.1-go${latest}.linux-amd64.info" \
+          | jq -r .Time)
+        released_epoch=$(date -u -d "${released}" +%s)
+        now_epoch=$(date -u +%s)
+        age_days=$(( (now_epoch - released_epoch) / 86400 ))
+        echo "go${latest} released at ${released} (${age_days}d ago)"
+
+        if [ "${age_days}" -lt "${COOLDOWN_DAYS}" ]; then
+          echo "Within ${COOLDOWN_DAYS}d cooldown; skipping"
+          echo "should_update=false" | tee -a "$GITHUB_OUTPUT"
+        else
+          echo "should_update=true" | tee -a "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up Go ${{ steps.versions.outputs.latest }}
+      if: steps.versions.outputs.should_update == 'true'
+      uses: actions/setup-go@v6
+      with:
+        go-version: ${{ steps.versions.outputs.latest }}
+        cache: false
+
+    - name: Update go.mod and tidy
+      if: steps.versions.outputs.should_update == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        LATEST: ${{ steps.versions.outputs.latest }}
+      run: |
+        set -euo pipefail
+        go mod edit -go="${LATEST}"
+        go mod tidy
+
+    - name: Create Pull Request
+      id: pr
+      if: steps.versions.outputs.should_update == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        CURRENT: ${{ steps.versions.outputs.current }}
+        LATEST: ${{ steps.versions.outputs.latest }}
+        BASE_BRANCH: ${{ inputs.base-branch }}
+        BRANCH_PREFIX: ${{ inputs.branch-prefix }}
+        COMMIT_MESSAGE_TEMPLATE: ${{ inputs.commit-message }}
+        PR_BODY_TEMPLATE: ${{ inputs.pr-body }}
+        GIT_USER_NAME: ${{ inputs.git-user-name }}
+        GIT_USER_EMAIL: ${{ inputs.git-user-email }}
+      run: |
+        set -euo pipefail
+        if git diff --quiet -- go.mod go.sum; then
+          echo "No changes after tidy"
+          echo "updated=false" | tee -a "$GITHUB_OUTPUT"
+          echo "branch="        | tee -a "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        git config user.name  "${GIT_USER_NAME}"
+        git config user.email "${GIT_USER_EMAIL}"
+
+        branch="${BRANCH_PREFIX}${LATEST}"
+        commit_message="${COMMIT_MESSAGE_TEMPLATE//\{version\}/${LATEST}}"
+        pr_body="${PR_BODY_TEMPLATE//\{current\}/${CURRENT}}"
+        pr_body="${pr_body//\{latest\}/${LATEST}}"
+
+        git checkout -b "${branch}"
+        git add go.mod go.sum
+        git commit -m "${commit_message}"
+        git push -f origin "${branch}"
+
+        gh pr create \
+          --title "${commit_message}" \
+          --body  "${pr_body}" \
+          --base  "${BASE_BRANCH}" \
+          --head  "${branch}" || echo "PR already exists"
+
+        echo "updated=true"        | tee -a "$GITHUB_OUTPUT"
+        echo "branch=${branch}"    | tee -a "$GITHUB_OUTPUT"
